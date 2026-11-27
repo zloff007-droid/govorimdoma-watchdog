@@ -1,0 +1,53 @@
+name: Сторож Говорим дома
+
+# Проверка идёт с машины GitHub, а не с нашего сервера: если сервер умрёт
+# целиком, здесь всё равно узнают и напишут в Telegram.
+on:
+  schedule:
+    # Раз в 10 минут. GitHub может задержать запуск на несколько минут в часы
+    # пик — это известно и приемлемо: важна не секундная точность, а то, что
+    # тревога придёт без участия владельца и его компьютера.
+    - cron: '*/10 * * * *'
+  workflow_dispatch:        # кнопка «запустить сейчас» для ручной проверки
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Состояние между запусками: без него тревога повторялась бы каждые
+      # 10 минут, а сообщение «снова работает» не к чему привязать.
+      # Ключ каждый раз новый, восстановление — по префиксу.
+      - name: Восстановить состояние
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: watch-state-${{ github.run_id }}
+          restore-keys: |
+            watch-state-
+
+      - name: Проверить сервисы
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+        run: python watch.py
+
+      - name: Сохранить состояние
+        if: always()
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: watch-state-${{ github.run_id }}
