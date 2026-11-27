@@ -97,6 +97,9 @@ def send(token: str, chat: str, text: str, dry: bool = False) -> None:
     try:
         with urllib.request.urlopen(request, timeout=25) as response:
             response.read(200)
+        # Печатаем подтверждение: иначе в логе Actions не отличить «сообщение
+        # ушло» от «сообщение не понадобилось».
+        print("    telegram: сообщение принято")
     except Exception as e:  # noqa: BLE001
         print(f"    telegram не принял сообщение: {type(e).__name__}: {e}")
 
