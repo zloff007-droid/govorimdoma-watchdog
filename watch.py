@@ -11,9 +11,12 @@
 напрямую через Bot API — со своей стороны, не с нашего сервера. Значит
 тревога придёт, даже если сервер, бот и компьютер недоступны одновременно.
 
-Почему без SSH и без paramiko: у бота есть адрес
-https://pay.govorimdoma.ru/bot.txt, который отдаёт его состояние одной
-строкой (`OK age=12s`). Этого достаточно, а зависимостей — ноль.
+Где хранится состояние. В issues этого же репозитория: открытый issue
+«Авария: <что>» и есть признак «сейчас лежит». Первая версия держала состояние
+в кэше Actions, и это оказалось ненадёжным: собственный пост-шаг сохраняет
+кэш под тем же ключом, и второй шаг падает с «Unable to reserve cache».
+Issue не имеет этого изъяна, заодно даёт историю аварий и остаётся на виду,
+пока проблему не починили.
 
 Три попытки на проверку нужны потому, что одиночный сетевой сбой не должен
 поднимать владельца среди ночи. Тревога уходит, только если адрес не
@@ -43,11 +46,7 @@ TARGETS: list[tuple[str, str, object]] = [
 ATTEMPTS = 3          # сколько раз пробуем, прежде чем поднимать тревогу
 GAP = 20              # пауза между попытками, секунды
 UA = "GovorimDoma-github-watchdog/1.0 (+https://govorimdoma.ru)"
-STATE_PATH = Path(os.environ.get("WATCH_STATE", "state.json"))
-
-# Тревога повторяется не чаще раза в час: иначе при долгой аварии Telegram
-# превращается в ленту, и её перестают читать.
-REPEAT = 3600
+TITLE = "🔴 Авария: {}"
 
 
 def _get(url: str, timeout: float = 20) -> tuple[int, str]:
@@ -87,7 +86,7 @@ def check(url: str, rule: object, attempts: int = ATTEMPTS, gap: float = GAP) ->
 
 def send(token: str, chat: str, text: str, dry: bool = False) -> None:
     if dry:
-        print(f"    [telegram не отправляю] {text}")
+        print(f"    [telegram не отправляю] {text.splitlines()[0]}")
         return
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     data = json.dumps({"chat_id": chat, "text": text,
@@ -104,21 +103,40 @@ def send(token: str, chat: str, text: str, dry: bool = False) -> None:
         print(f"    telegram не принял сообщение: {type(e).__name__}: {e}")
 
 
-def load_state() -> dict:
+# --------------------------------------------------------------- issue-состояние
+
+def gh(path: str, method: str = "GET", data: dict | None = None) -> dict | list | None:
+    """Запрос к API GitHub токеном самого workflow. Нет токена — режим тишины."""
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return None
+    body = json.dumps(data).encode("utf-8") if data is not None else None
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}{path}", data=body, method=method,
+        headers={"Authorization": f"Bearer {token}",
+                 "Accept": "application/vnd.github+json",
+                 "User-Agent": UA,
+                 "Content-Type": "application/json"})
     try:
-        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        with urllib.request.urlopen(request, timeout=25) as response:
+            raw = response.read()
+            return json.loads(raw) if raw else {}
+    except Exception as e:  # noqa: BLE001
+        print(f"    github api {method} {path}: {type(e).__name__}: {e}")
+        return None
 
 
-def save_state(state: dict) -> None:
-    tmp = STATE_PATH.with_suffix(".tmp")
-    try:
-        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
-        tmp.replace(STATE_PATH)
-    except OSError as e:
-        print(f"    состояние не сохранилось: {e}")
+def open_incidents() -> dict[str, int]:
+    """Открытые аварии: заголовок → номер issue."""
+    issues = gh("/issues?state=open&per_page=100") or []
+    result = {}
+    if isinstance(issues, list):
+        for issue in issues:
+            title = (issue.get("title") or "").strip()
+            if title.startswith("🔴 Авария:"):
+                result[title] = int(issue["number"])
+    return result
 
 
 def main() -> int:
@@ -130,40 +148,41 @@ def main() -> int:
     attempts = 1 if short else ATTEMPTS
     gap = 1 if short else GAP
 
-    state = load_state()
-    now = time.time()
+    incidents = open_incidents()
     broken: list[str] = []
-    print(f"сторож GitHub: {time.strftime('%d.%m %H:%M:%S', time.localtime(now))}"
-          f"{' (dry-run)' if dry else ''}")
+    print(f"сторож GitHub: {time.strftime('%d.%m %H:%M:%S', time.localtime())}"
+          f"{' (dry-run)' if dry else ''}; открытых аварий: {len(incidents)}")
 
     for name, url, rule in TARGETS:
         ok, detail = check(url, rule, attempts=attempts, gap=gap)
-        mark = "OK  " if ok else "СБОЙ"
-        print(f"  {mark} {name}: {detail}")
+        print(f"  {'OK  ' if ok else 'СБОЙ'} {name}: {detail}")
+        title = TITLE.format(name)
 
-        entry = state.get(name) or {}
         if ok:
-            if entry.get("down"):
+            if title in incidents:
+                gh(f"/issues/{incidents[title]}/comments", "POST",
+                   {"body": f"Проверка снова проходит: {detail}"})
+                gh(f"/issues/{incidents[title]}", "PATCH",
+                   {"state": "closed", "state_reason": "completed"})
+                print("    авария закрыта")
                 send(token, chat, f"✅ {name} снова работает.\n{detail}", dry)
-                entry = {}
-            else:
-                entry["down"] = False
-            entry.pop("alerted", None)
-            state[name] = entry
             continue
 
         broken.append(f"{name}: {detail}")
-        entry["down"] = True
-        last_alert = float(entry.get("alerted") or 0)
-        if now - last_alert >= REPEAT:
-            send(token, chat,
-                 f"🔴 {name} не отвечает\n{url}\n{detail}\n"
-                 f"проверка: GitHub Actions, {time.strftime('%d.%m %H:%M', time.localtime(now))}",
-                 dry)
-            entry["alerted"] = now
-        state[name] = entry
+        if title in incidents:
+            print(f"    авария уже открыта (#{incidents[title]}), не дублирую")
+            continue
+        created = gh("/issues", "POST", {
+            "title": title,
+            "body": (f"Проверка не проходит.\n\nАдрес: {url}\nПричина: {detail}\n"
+                     f"Время: {time.strftime('%d.%m.%Y %H:%M', time.localtime())}\n\n"
+                     "Закроется само, когда проверка снова пройдёт."),
+        })
+        number = created.get("number") if isinstance(created, dict) else None
+        if number:
+            print(f"    открыта авария #{number}")
+        send(token, chat, f"🔴 {name} не отвечает\n{url}\n{detail}", dry)
 
-    save_state(state)
     if broken:
         print("итог: " + "; ".join(broken))
         return 1

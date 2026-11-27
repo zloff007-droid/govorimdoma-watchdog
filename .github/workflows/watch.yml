@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  issues: write             # состояние аварий живёт в issues этого репозитория
 
 concurrency:
   group: watchdog
@@ -28,26 +29,12 @@ jobs:
         with:
           python-version: '3.12'
 
-      # Состояние между запусками: без него тревога повторялась бы каждые
-      # 10 минут, а сообщение «снова работает» не к чему привязать.
-      # Ключ каждый раз новый, восстановление — по префиксу.
-      - name: Восстановить состояние
-        uses: actions/cache@v4
-        with:
-          path: state.json
-          key: watch-state-${{ github.run_id }}
-          restore-keys: |
-            watch-state-
-
+      # Состояние — открытый issue «🔴 Авария: …». Кэш Actions для этого не
+      # годится: его собственный пост-шаг сохраняет тот же ключ, и второй шаг
+      # падает с «Unable to reserve cache». Issue заодно даёт историю аварий.
       - name: Проверить сервисы
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TG_ADMIN_ID: ${{ secrets.TG_ADMIN_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python watch.py
-
-      - name: Сохранить состояние
-        if: always()
-        uses: actions/cache@v4
-        with:
-          path: state.json
-          key: watch-state-${{ github.run_id }}

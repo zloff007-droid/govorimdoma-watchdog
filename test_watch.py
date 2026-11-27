@@ -3,18 +3,16 @@
 Главное, что здесь защищено от повторной поломки:
 
   * одиночный сбой не поднимает тревогу (три попытки);
-  * при долгой аварии сообщение не повторяется чаще раза в час;
-  * когда сервис вернулся — приходит «снова работает», иначе владелец до
-    утра считает, что всё ещё лежит.
+  * одна авария — один issue и одно сообщение, а не по сообщению каждые
+    10 минут (первая версия именно этим и грешила);
+  * когда сервис вернулся, issue закрывается и приходит «снова работает» —
+    иначе владелец до утра считает, что всё ещё лежит.
 """
 
 from __future__ import annotations
 
 import os
 import sys
-import tempfile
-import time
-from pathlib import Path
 
 import watch
 
@@ -29,6 +27,34 @@ def check(name: str, ok: bool, detail: str = "") -> None:
         FAILED += 1
 
 
+class FakeGitHub:
+    """Вместо API GitHub: помнит issues, чтобы проверить переходы состояний."""
+
+    def __init__(self) -> None:
+        self.issues: dict[int, dict] = {}
+        self.comments: list[str] = []
+        self.next_id = 1
+
+    def __call__(self, path: str, method: str = "GET", data: dict | None = None):
+        if path.startswith("/issues?state=open"):
+            return [{"number": n, "title": i["title"]}
+                    for n, i in self.issues.items() if i["state"] == "open"]
+        if path == "/issues" and method == "POST":
+            number = self.next_id
+            self.next_id += 1
+            self.issues[number] = {"title": data["title"], "state": "open"}
+            return {"number": number}
+        if path.endswith("/comments"):
+            self.comments.append(data["body"])
+            return {}
+        if method == "PATCH":
+            number = int(path.split("/")[2])
+            if number in self.issues:
+                self.issues[number]["state"] = data.get("state", "open")
+            return {}
+        return None
+
+
 def fake_get(responses: dict[str, tuple[int, str]]):
     """Подменить сеть: адрес → (код, тело). Отсутствующий адрес = сбой сети."""
     def _get(url: str, timeout: float = 20) -> tuple[int, str]:
@@ -38,61 +64,59 @@ def fake_get(responses: dict[str, tuple[int, str]]):
     return _get
 
 
-def run(targets, responses, state_path: Path) -> int:
+def run(targets, responses, gh) -> int:
     watch.TARGETS = targets
     watch._get = fake_get(responses)
+    watch.gh = gh
     watch.send = lambda token, chat, text, dry=False: SENT.append(text)
-    watch.STATE_PATH = state_path
     os.environ["TELEGRAM_BOT_TOKEN"] = "TOKEN"
     os.environ["TG_ADMIN_ID"] = "1"
     return watch.main()
 
 
 def main() -> int:
-    # В тесте паузы не нужны: ждать по 20 секунд между попытками пришлось бы
-    # в каждом сценарии, а проверяется логика, а не терпение.
+    # Паузы между попытками в тестах не нужны: проверяется логика.
     watch.ATTEMPTS = 1
     watch.GAP = 0
-    tmpdir = Path(tempfile.mkdtemp())
-    state = tmpdir / "state.json"
 
-    print("\n[1] всё отвечает — тревоги нет")
+    print("\n[1] всё отвечает — тревоги и аварий нет")
     SENT.clear()
-    code = run([("Сайт", "u-ok", None)], {"u-ok": (200, "страница")}, state)
+    gh = FakeGitHub()
+    code = run([("Сайт", "u-ok", None)], {"u-ok": (200, "страница")}, gh)
     check("выход 0", code == 0, str(code))
     check("сообщений нет", SENT == [], str(SENT))
+    check("аварий не открыто", not gh.issues, str(gh.issues))
 
-    print("\n[2] адрес не отвечает — одна тревога, даже если проверять дважды")
+    print("\n[2] адрес не отвечает — одна авария и одна тревога")
     SENT.clear()
-    code = run([("Сайт", "u-dead", None)], {}, state)
+    code = run([("Сайт", "u-dead", None)], {}, gh)
     check("выход 1", code == 1, str(code))
+    check("issue открыт", len(gh.issues) == 1, str(gh.issues))
+    check("в заголовке название", "Сайт" in list(gh.issues.values())[0]["title"])
     check("тревога отправлена", len(SENT) == 1, str(len(SENT)))
-    check("в тексте есть адрес", "u-dead" in SENT[0], SENT[0][:60])
-    run([("Сайт", "u-dead", None)], {}, state)
-    check("повторно не спамит", len(SENT) == 1, str(len(SENT)))
+    check("в тексте есть адрес", "u-dead" in SENT[0], SENT[0].splitlines()[0])
 
-    print("\n[3] сервис вернулся — приходит «снова работает»")
+    print("\n[3] проверка повторилась — не дублирует ни issue, ни сообщение")
+    run([("Сайт", "u-dead", None)], {}, gh)
+    check("issue по-прежнему один", len(gh.issues) == 1, str(len(gh.issues)))
+    check("сообщений не прибавилось", len(SENT) == 1, str(len(SENT)))
+
+    print("\n[4] сервис вернулся — issue закрыт, пришло «снова работает»")
     SENT.clear()
-    code = run([("Сайт", "u-dead", None)], {"u-dead": (200, "ок")}, state)
+    code = run([("Сайт", "u-dead", None)], {"u-dead": (200, "ок")}, gh)
     check("выход 0", code == 0, str(code))
+    check("issue закрыт", list(gh.issues.values())[0]["state"] == "closed")
     check("одно сообщение о возврате", len(SENT) == 1, str(len(SENT)))
-    check("это именно «снова работает»", "снова работает" in SENT[0], SENT[0][:60])
-
-    print("\n[4] повтор тревоги не чаще раза в час")
-    SENT.clear()
-    run([("Сайт", "u-dead2", None)], {}, state)
-    check("первая тревога", len(SENT) == 1, str(len(SENT)))
-    saved = watch.load_state()
-    # Искусственно «состариваем» отметку, как будто прошёл час.
-    saved["Сайт"]["alerted"] = time.time() - watch.REPEAT - 1
-    watch.save_state(saved)
-    run([("Сайт", "u-dead2", None)], {}, state)
-    check("после часа повторилась", len(SENT) == 2, str(len(SENT)))
+    check("это именно «снова работает»", "снова работает" in SENT[0], SENT[0].splitlines()[0])
+    check("в issue добавлен комментарий", len(gh.comments) == 1, str(gh.comments))
 
     print("\n[5] правила проверки тела")
     watch._get = fake_get({"u-bot": (200, "STALE age=400s")})
     ok, detail = watch.check("u-bot", lambda body: body.strip().startswith("OK"))
     check("STALE — это сбой", not ok, detail)
+    watch._get = fake_get({"u-bot": (200, "DOWN container=false")})
+    ok, detail = watch.check("u-bot", lambda body: body.strip().startswith("OK"))
+    check("DOWN — это сбой", not ok, detail)
     watch._get = fake_get({"u-bot": (200, "OK age=12s")})
     ok, detail = watch.check("u-bot", lambda body: body.strip().startswith("OK"))
     check("OK — это здоров", ok, detail)
